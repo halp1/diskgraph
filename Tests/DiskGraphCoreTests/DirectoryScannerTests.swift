@@ -273,6 +273,40 @@ private func node(_ tree: FileTree, _ relativePath: String) -> NodeID? {
         #expect(tree.errors.contains { $0.code == EACCES })
     }
 
+    @Test(arguments: ["denied.bin", ""])
+    func reportsBulkEntryErrorsWithoutLosingReadableSiblings(name: String) throws {
+        let fixture = try Fixture()
+        try fixture.file("visible.bin", bytes: 17)
+        let options = ScanOptions()
+        let state = ScanState(
+            options: options, rootDevice: 0, volumeMap: VolumeMap(excludedMountPoints: []))
+        state.appendRoot(name: "root", flags: [.directory], logicalSize: 0, allocatedSize: 0,
+                         creationTime: 0, modificationTime: 0)
+        state.push(node: 0, path: fixture.root.path)
+        let reader = BulkDirectoryReader()
+        var sentError = false
+        let worker = ScanWorker(state: state, options: options, cancellation: ScanCancellation()) {
+            fd, body in
+            if !sentError {
+                sentError = true
+                Array(name.utf8).withUnsafeBytes { bytes in
+                    body(BulkEntry(
+                        name: bytes, objectType: 0, deviceID: 0, fileID: 0, linkCount: 0,
+                        logicalSize: 0, allocatedSize: 0, creationTime: 0, modificationTime: 0,
+                        error: UInt32(EACCES)))
+                }
+            }
+            return try reader.readBatch(fd: fd, body)
+        }
+        worker.run()
+        state.rollUpSizes()
+
+        let path = name.isEmpty ? fixture.root.path : fixture.root.appendingPathComponent(name).path
+        #expect(state.storage.logicalSize[0] == 17)
+        #expect(state.errors == [FileTree.ScanError(path: path, code: EACCES)])
+        #expect(state.rootReadError == nil)
+    }
+
     @Test(arguments: VolumeScope.allCases)
     func appliesVolumeScopeToAnUnlistedDirectoryOnAnotherDevice(scope: VolumeScope) throws {
         let fixture = try Fixture()
@@ -366,6 +400,30 @@ private func node(_ tree: FileTree, _ relativePath: String) -> NodeID? {
         } catch ScanFailure.cancelled {
             // Cancellation takes precedence over looking up a root.
         }
+    }
+
+    @Test func cancellationBetweenBatchesStopsWithoutPublishingPartialChildren() throws {
+        let fixture = try Fixture()
+        try fixture.file("visible.bin", bytes: 17)
+        let options = ScanOptions()
+        let state = ScanState(
+            options: options, rootDevice: 0, volumeMap: VolumeMap(excludedMountPoints: []))
+        state.appendRoot(name: "root", flags: [.directory], logicalSize: 0, allocatedSize: 0,
+                         creationTime: 0, modificationTime: 0)
+        state.push(node: 0, path: fixture.root.path)
+        let cancellation = ScanCancellation()
+        let reader = BulkDirectoryReader()
+        var reads = 0
+        let worker = ScanWorker(state: state, options: options, cancellation: cancellation) { fd, body in
+            let hasMore = try reader.readBatch(fd: fd, body)
+            reads += 1
+            cancellation.cancel()
+            return hasMore
+        }
+        worker.run()
+
+        #expect(reads == 1)
+        #expect(state.storage.parent.count == 1)
     }
 
     @Test func cancellationStopsTheScan() throws {

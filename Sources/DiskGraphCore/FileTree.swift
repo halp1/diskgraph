@@ -49,7 +49,7 @@ public final class FileTree: @unchecked Sendable {
     public let flags: [UInt8]
     public let depth: [UInt16]
 
-    /// Directories that could not be opened, with the failing `errno`.
+    /// Paths whose directory or entry metadata could not be read, with the failing `errno`.
     public let errors: [ScanError]
 
     public struct ScanError: Sendable, Hashable {

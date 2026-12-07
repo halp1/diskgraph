@@ -153,8 +153,8 @@ public final class DirectoryScanner {
         }
 
         guard !cancellation.isCancelled else { throw ScanFailure.cancelled }
-        if let error = state.errors.first(where: { $0.path == root }) {
-            throw ScanFailure.unreadableRoot(path: error.path, code: error.code)
+        if let code = state.rootReadError {
+            throw ScanFailure.unreadableRoot(path: root, code: code)
         }
 
         state.rollUpSizes()
@@ -200,6 +200,7 @@ final class ScanState: @unchecked Sendable {
     private let treeLock = NSLock()
     var storage = FileTreeStorage()
     var errors: [FileTree.ScanError] = []
+    private(set) var rootReadError: Int32?
 
     private let queueLock = NSCondition()
     private var pending: [(node: NodeID, path: String)] = []
@@ -300,11 +301,14 @@ final class ScanState: @unchecked Sendable {
         return first
     }
 
-    func markUnreadable(node: NodeID, path: String, code: Int32) {
+    func recordError(path: String, code: Int32, unreadableNode: NodeID? = nil) {
         treeLock.lock()
-        storage.flags[Int(node)] |= NodeFlags.unreadable.rawValue
+        defer { treeLock.unlock() }
+        if let node = unreadableNode {
+            storage.flags[Int(node)] |= NodeFlags.unreadable.rawValue
+            if node == 0 { rootReadError = code }
+        }
         errors.append(FileTree.ScanError(path: path, code: code))
-        treeLock.unlock()
     }
 
     func depth(of node: NodeID) -> UInt16 {
@@ -500,19 +504,23 @@ struct ScannedEntry {
 // MARK: - Worker
 
 final class ScanWorker {
+    typealias ReadBatch = (Int32, (BulkEntry) -> Void) throws -> Bool
+
     private let state: ScanState
     private let options: ScanOptions
     private let cancellation: ScanCancellation
-    private let reader = BulkDirectoryReader()
+    private let readBatch: ReadBatch
 
     private var entries: [ScannedEntry] = []
     private var nameScratch: [UInt8] = []
     private var subdirectories: [(index: Int, name: String)] = []
 
-    init(state: ScanState, options: ScanOptions, cancellation: ScanCancellation) {
+    init(state: ScanState, options: ScanOptions, cancellation: ScanCancellation,
+         readBatch: ReadBatch? = nil) {
         self.state = state
         self.options = options
         self.cancellation = cancellation
+        self.readBatch = readBatch ?? BulkDirectoryReader().readBatch
         entries.reserveCapacity(512)
         nameScratch.reserveCapacity(16 * 1024)
         subdirectories.reserveCapacity(64)
@@ -538,7 +546,7 @@ final class ScanWorker {
 
         let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else {
-            state.markUnreadable(node: node, path: path, code: errno)
+            state.recordError(path: path, code: errno, unreadableNode: node)
             return
         }
         defer { close(fd) }
@@ -546,10 +554,10 @@ final class ScanWorker {
         while !cancellation.isCancelled {
             var hasMore = false
             do {
-                hasMore = try reader.readBatch(fd: fd) { entry in self.collect(entry) }
+                hasMore = try readBatch(fd) { entry in self.collect(entry, in: path) }
             } catch {
                 let code = (error as? POSIXError)?.code.rawValue ?? EIO
-                state.markUnreadable(node: node, path: path, code: code)
+                state.recordError(path: path, code: code, unreadableNode: node)
                 break
             }
             if !hasMore { break }
@@ -584,8 +592,14 @@ final class ScanWorker {
         state.pushAll(tasks)
     }
 
-    private func collect(_ entry: BulkEntry) {
-        guard entry.error == 0, entry.name.count > 0 else { return }
+    private func collect(_ entry: BulkEntry, in directory: String) {
+        if entry.error != 0 {
+            let name = String(decoding: entry.name, as: UTF8.self)
+            let path = name.isEmpty ? directory : (directory as NSString).appendingPathComponent(name)
+            state.recordError(path: path, code: Int32(bitPattern: entry.error))
+            return
+        }
+        guard !entry.name.isEmpty else { return }
 
         var flags = NodeFlags()
         var logical = entry.logicalSize

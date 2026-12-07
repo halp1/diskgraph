@@ -25,13 +25,17 @@ public struct SunburstLayout {
         viewSize: SIMD2<Float>
     ) -> GraphLayoutResult {
         let total = tree.size(of: root, mode: options.sizeMode)
-        guard total > 0, options.graphLevels > 0, viewSize.x > 0, viewSize.y > 0 else {
+        let hole = options.holeRadiusFraction
+        guard total > 0, viewSize.x.isFinite, viewSize.y.isFinite,
+              viewSize.x > 0, viewSize.y > 0,
+              options.ringMetrics(visibleLevels: options.graphLevels) != nil
+        else {
             return GraphLayoutResult(
                 cells: [], root: root, options: options, viewSize: viewSize,
-                discRadiusFraction: options.holeRadiusFraction)
+                discRadiusFraction: hole.isFinite ? max(0, hole) : 0)
         }
 
-        let radiusInPoints = min(viewSize.x, viewSize.y) / 2
+        let radiusInPoints = Double(min(viewSize.x, viewSize.y)) / 2
         let dateRange = CellPalette.dateRange(of: tree, root: root, mode: options.colorMode)
 
         // Pass one: angles, colours and the ring index for every drawable cell. Radii come
@@ -42,13 +46,8 @@ public struct SunburstLayout {
         levels.reserveCapacity(4096)
         var deepestLevel = 0
 
-        // Provisional metrics for the threshold test. Using the deepest possible disc here
-        // means a cell is never dropped for being thin in a disc that then grows.
-        let provisional = options.ringMetrics(visibleLevels: options.graphLevels)
-            ?? (hole: 0, ringWidth: 1)
-
-        var stack: [(node: NodeID, start: Float, sweep: Float, level: Int)] = [
-            (root, options.startAngle, 2 * .pi, 0)
+        var stack: [(node: NodeID, angles: LayoutAngleRange, level: Int)] = [
+            (root, LayoutAngleRange(startAngle: options.startAngle), 0)
         ]
 
         while let frame = stack.popLast() {
@@ -58,24 +57,27 @@ public struct SunburstLayout {
             let parentSize = tree.size(of: frame.node, mode: options.sizeMode)
             guard parentSize > 0 else { continue }
 
-            let outerAtLevel = provisional.hole + provisional.ringWidth * Float(level)
-            let minSweep = outerAtLevel * radiusInPoints > 0
-                ? Float(options.mergeThreshold) / (outerAtLevel * radiusInPoints)
-                : .greatestFiniteMagnitude
+            // The ring can shrink in deeper layouts. Use its largest possible radius
+            // in view points so a slice that could fit is kept.
+            let ringRadius = Double(options.discRadiusFraction(visibleLevels: level)) * radiusInPoints
+            let minSweep = options.mergeThreshold / ringRadius
 
             let children = tree.sortedChildren(of: frame.node, mode: options.sizeMode)
-            var angle = frame.start
+            var angle = frame.angles.start
+            var drawnSize: Int64 = 0
             var mergedSize: Int64 = 0
             var mergedCount = 0
 
             for child in children {
                 let size = tree.size(of: child, mode: options.sizeMode)
                 guard size > 0 else { continue }
-                let sweep = frame.sweep * Float(size) / Float(parentSize)
+                let end = frame.angles.boundary(after: drawnSize + size, total: parentSize)
+                let startAngle = Float(angle)
+                let endAngle = Float(end)
 
                 // Children are largest-first, so once one is too thin every later one is
                 // too. Sum the tail into the gray cell and keep going.
-                if sweep < minSweep {
+                if mergedSize > 0 || end - angle < minSweep || endAngle <= startAngle {
                     mergedSize += size
                     mergedCount += 1
                     continue
@@ -88,10 +90,10 @@ public struct SunburstLayout {
                 if isPackage { flags.insert(.package) }
 
                 cells.append(CellInstance(
-                    pie: SIMD4(0, 0, angle, angle + sweep),
+                    pie: SIMD4(0, 0, startAngle, endAngle),
                     rect: .zero,
                     color: color(
-                        tree: tree, node: child, midAngle: angle + sweep / 2, level: level,
+                        tree: tree, node: child, midAngle: Float((angle + end) / 2), level: level,
                         options: options, dateRange: dateRange),
                     pieAlpha: 1,
                     rectAlpha: 0,
@@ -102,15 +104,15 @@ public struct SunburstLayout {
 
                 let subdivides = isDirectory && (options.showPackageContents || !isPackage)
                 if subdivides, level < options.graphLevels {
-                    stack.append((child, angle, sweep, level))
+                    stack.append((child, LayoutAngleRange(start: angle, end: end), level))
                 }
-                angle += sweep
+                angle = end
+                drawnSize += size
             }
 
-            if mergedSize > 0 {
-                let sweep = frame.sweep * Float(mergedSize) / Float(parentSize)
+            if mergedSize > 0, Float(frame.angles.end) > Float(angle) {
                 cells.append(CellInstance(
-                    pie: SIMD4(0, 0, angle, angle + sweep),
+                    pie: SIMD4(0, 0, Float(angle), Float(frame.angles.end)),
                     rect: .zero,
                     color: CellPalette.mergedGray,
                     pieAlpha: 1,

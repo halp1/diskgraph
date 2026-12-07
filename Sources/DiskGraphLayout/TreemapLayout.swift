@@ -27,14 +27,16 @@ public enum TreemapStrategy: String, CaseIterable, Sendable, Codable {
     }
 }
 
+// Keep subdivision in Double when a full-size tile leaves only a narrow strip.
 struct LayoutRect {
-    var x: Float
-    var y: Float
-    var width: Float
-    var height: Float
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
 
-    var area: Float { max(0, width) * max(0, height) }
-    var shorterSide: Float { min(width, height) }
+    var area: Double { max(0, width) * max(0, height) }
+    var shorterSide: Double { min(width, height) }
+    var instanceRect: SIMD4<Float> { SIMD4(Float(x), Float(y), Float(width), Float(height)) }
 }
 
 /// Lays out the tree map.
@@ -58,25 +60,26 @@ public struct TreemapLayout {
     ) -> GraphLayoutResult {
         var cells: [CellInstance] = []
         let total = tree.size(of: root, mode: options.sizeMode)
-        guard total > 0, viewSize.x > 0, viewSize.y > 0 else {
+        guard total > 0, viewSize.x.isFinite, viewSize.y.isFinite,
+              viewSize.x > 0, viewSize.y > 0
+        else {
             return GraphLayoutResult(cells: cells, root: root, options: options, viewSize: viewSize)
         }
 
         let dateRange = CellPalette.dateRange(of: tree, root: root, mode: options.colorMode)
         let rootDepth = Int(tree.depth[Int(root)])
         // Thresholds are expressed in points, so convert once into normalised units.
-        let minSide = SIMD2<Float>(
-            Float(options.mergeThreshold) / viewSize.x,
-            Float(options.mergeThreshold) / viewSize.y)
+        let minCellArea = (options.mergeThreshold / Double(viewSize.x))
+            * (options.mergeThreshold / Double(viewSize.y))
 
         cells.reserveCapacity(min(tree.count, 1 << 16))
 
         var stack: [Frame] = [
             Frame(node: root, rect: LayoutRect(x: 0, y: 0, width: 1, height: 1),
-                  angleStart: options.startAngle, angleSweep: 2 * .pi, level: 0)
+                  angles: LayoutAngleRange(startAngle: options.startAngle), level: 0)
         ]
         var childRects: [LayoutRect] = []
-        var areas: [Float] = []
+        var areas: [Double] = []
 
         while let frame = stack.popLast() {
             let parentSize = tree.size(of: frame.node, mode: options.sizeMode)
@@ -89,14 +92,13 @@ public struct TreemapLayout {
             // arrive largest-first, so the visible set is always a prefix and the merged
             // group a suffix. Zero-sized children sort to the very end and are dropped.
             let rectArea = frame.rect.area
-            let minCellArea = minSide.x * minSide.y
             var visibleCount = 0
             var mergedSize: Int64 = 0
             var mergedCount = 0
             for child in children {
                 let size = tree.size(of: child, mode: options.sizeMode)
                 guard size > 0 else { continue }
-                let share = Float(size) / Float(parentSize)
+                let share = Double(size) / Double(parentSize)
                 if mergedSize == 0, share * rectArea >= minCellArea {
                     visibleCount += 1
                 } else {
@@ -106,11 +108,11 @@ public struct TreemapLayout {
             }
 
             areas.removeAll(keepingCapacity: true)
-            let scale = rectArea / Float(parentSize)
+            let scale = rectArea / Double(parentSize)
             for index in 0 ..< visibleCount {
-                areas.append(Float(tree.size(of: children[index], mode: options.sizeMode)) * scale)
+                areas.append(Double(tree.size(of: children[index], mode: options.sizeMode)) * scale)
             }
-            if mergedSize > 0 { areas.append(Float(mergedSize) * scale) }
+            if mergedSize > 0 { areas.append(Double(mergedSize) * scale) }
             guard !areas.isEmpty else { continue }
 
             childRects.removeAll(keepingCapacity: true)
@@ -120,12 +122,16 @@ public struct TreemapLayout {
 
             // Angles are allocated over *all* children, merged or not, so a node's hue is
             // identical to the one the pie chart would give it.
-            var angle = frame.angleStart
+            var angle = frame.angles.start
+            var drawnSize: Int64 = 0
             for index in 0 ..< visibleCount {
                 let child = children[index]
                 let size = tree.size(of: child, mode: options.sizeMode)
-                let sweep = frame.angleSweep * Float(size) / Float(parentSize)
+                drawnSize += size
+                let start = angle
+                angle = frame.angles.boundary(after: drawnSize, total: parentSize)
                 let rect = childRects[index]
+                guard rect.shorterSide > 0 else { continue }
                 let isDirectory = tree.isDirectory(child)
                 let isPackage = tree.nodeFlags(child).contains(.package)
                 let depth = Int(tree.depth[Int(child)]) - rootDepth
@@ -141,9 +147,9 @@ public struct TreemapLayout {
 
                 cells.append(CellInstance(
                     pie: .zero,
-                    rect: SIMD4(rect.x, rect.y, rect.width, rect.height),
+                    rect: rect.instanceRect,
                     color: color(
-                        tree: tree, node: child, midAngle: angle + sweep / 2, depth: depth,
+                        tree: tree, node: child, midAngle: Float((start + angle) / 2), depth: depth,
                         options: options, dateRange: dateRange),
                     pieAlpha: 0,
                     // A cell that gets subdivided is not filled — its children cover it and
@@ -153,19 +159,18 @@ public struct TreemapLayout {
                     nodeID: child,
                     flags: flags))
 
-                if subdivides, rect.shorterSide > 0 {
+                if subdivides {
                     stack.append(Frame(
-                        node: child, rect: rect, angleStart: angle, angleSweep: sweep,
+                        node: child, rect: rect, angles: LayoutAngleRange(start: start, end: angle),
                         level: frame.level + 1))
                 }
-                angle += sweep
             }
 
-            if mergedSize > 0 {
+            if mergedSize > 0, childRects[visibleCount].shorterSide > 0 {
                 let rect = childRects[visibleCount]
                 cells.append(CellInstance(
                     pie: .zero,
-                    rect: SIMD4(rect.x, rect.y, rect.width, rect.height),
+                    rect: rect.instanceRect,
                     color: CellPalette.mergedGray,
                     pieAlpha: 0,
                     rectAlpha: 1,
@@ -190,8 +195,7 @@ public struct TreemapLayout {
     private struct Frame {
         var node: NodeID
         var rect: LayoutRect
-        var angleStart: Float
-        var angleSweep: Float
+        var angles: LayoutAngleRange
         var level: Int
     }
 
@@ -216,7 +220,7 @@ public struct TreemapLayout {
     // MARK: - Arrangements
 
     func arrange(
-        areas: [Float], in rect: LayoutRect, strategy: TreemapStrategy, level: Int,
+        areas: [Double], in rect: LayoutRect, strategy: TreemapStrategy, level: Int,
         into out: inout [LayoutRect]
     ) {
         switch strategy {
@@ -238,7 +242,7 @@ public struct TreemapLayout {
     /// Strip treemap. Rows run across the rectangle's longer axis and each row's
     /// thickness is chosen so its cells come out as square as possible; with `snake` the
     /// fill direction alternates row to row.
-    func strips(areas: [Float], in rect: LayoutRect, snake: Bool, into out: inout [LayoutRect]) {
+    func strips(areas: [Double], in rect: LayoutRect, snake: Bool, into out: inout [LayoutRect]) {
         var remaining = rect
         var index = 0
         var row = 0
@@ -252,10 +256,10 @@ public struct TreemapLayout {
             }
 
             // Grow the run while the worst aspect ratio in it keeps improving.
-            var runArea: Float = 0
-            var runMin = Float.greatestFiniteMagnitude
-            var runMax: Float = 0
-            var best = Float.greatestFiniteMagnitude
+            var runArea: Double = 0
+            var runMin = Double.greatestFiniteMagnitude
+            var runMax: Double = 0
+            var best = Double.greatestFiniteMagnitude
             var end = index
 
             while end < areas.count {
@@ -277,7 +281,7 @@ public struct TreemapLayout {
 
             let available = horizontal ? remaining.height : remaining.width
             let thickness = runArea > 0 ? min(runArea / stripLength, available) : available
-            var offset: Float = 0
+            var offset: Double = 0
             let reversed = snake && row % 2 == 1
 
             for i in index ..< end {
@@ -304,7 +308,7 @@ public struct TreemapLayout {
     }
 
     /// Winds strips around the edge of the rectangle, working inwards.
-    func spiral(areas: [Float], in rect: LayoutRect, into out: inout [LayoutRect]) {
+    func spiral(areas: [Double], in rect: LayoutRect, into out: inout [LayoutRect]) {
         var remaining = rect
         var index = 0
         var edge = 0
@@ -318,10 +322,10 @@ public struct TreemapLayout {
             let stripLength = horizontal ? remaining.width : remaining.height
             guard stripLength > 0 else { break }
 
-            var runArea: Float = 0
-            var runMin = Float.greatestFiniteMagnitude
-            var runMax: Float = 0
-            var best = Float.greatestFiniteMagnitude
+            var runArea: Double = 0
+            var runMin = Double.greatestFiniteMagnitude
+            var runMax: Double = 0
+            var best = Double.greatestFiniteMagnitude
             var end = index
             while end < areas.count {
                 let area = max(areas[end], 0)
@@ -343,11 +347,11 @@ public struct TreemapLayout {
             let thickness = runArea > 0 ? min(runArea / stripLength, available) : available
             // Edges run top → right → bottom → left, so every other one is reversed.
             let reversed = edge == 2 || edge == 3
-            var offset: Float = 0
+            var offset: Double = 0
             for i in index ..< end {
                 let extent = runArea > 0 ? stripLength * (max(areas[i], 0) / runArea) : 0
                 let position = reversed ? stripLength - offset - extent : offset
-                switch edge % 4 {
+                switch edge {
                 case 0: // top, left → right
                     out.append(LayoutRect(x: remaining.x + position, y: remaining.y,
                                           width: extent, height: thickness))
@@ -366,25 +370,25 @@ public struct TreemapLayout {
                 offset += extent
             }
 
-            switch edge % 4 {
+            switch edge {
             case 0: remaining.y += thickness; remaining.height -= thickness
             case 1: remaining.width -= thickness
             case 2: remaining.height -= thickness
             default: remaining.x += thickness; remaining.width -= thickness
             }
             index = end
-            edge += 1
+            edge = (edge + 1) % 4
         }
     }
 
     /// Slice-and-dice along a single axis.
-    func slice(areas: [Float], in rect: LayoutRect, horizontal: Bool, into out: inout [LayoutRect]) {
+    func slice(areas: [Double], in rect: LayoutRect, horizontal: Bool, into out: inout [LayoutRect]) {
         let total = areas.reduce(0) { $0 + max($1, 0) }
         guard total > 0 else {
             appendDegenerate(areas.count, at: rect, into: &out)
             return
         }
-        var offset: Float = 0
+        var offset: Double = 0
         for area in areas {
             let share = max(area, 0) / total
             if horizontal {
@@ -409,7 +413,7 @@ public struct TreemapLayout {
     /// `area / thickness`, so the ratio is monotonic in area and only the smallest and
     /// largest members can be the worst.
     @inline(__always)
-    func worstAspect(thickness: Float, smallest: Float, largest: Float) -> Float {
+    func worstAspect(thickness: Double, smallest: Double, largest: Double) -> Double {
         guard thickness > 0, smallest > 0 else { return .greatestFiniteMagnitude }
         let squared = thickness * thickness
         return max(squared / smallest, largest / squared)

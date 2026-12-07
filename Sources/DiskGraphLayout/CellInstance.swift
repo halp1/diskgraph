@@ -160,7 +160,11 @@ public struct GraphOptions: Sendable, Equatable, Codable {
     ///
     /// Returns `nil` when there is nothing to draw.
     public func ringMetrics(visibleLevels: Int) -> (hole: Float, ringWidth: Float)? {
-        guard visibleLevels > 0 else { return nil }
+        guard visibleLevels > 0, graphLevels > 0,
+              holeRadiusFraction.isFinite, holeRadiusFraction >= 0,
+              ringWidthFraction.isFinite, ringWidthFraction > 0,
+              maximumRadiusFraction.isFinite, maximumRadiusFraction > holeRadiusFraction
+        else { return nil }
         let levels = Float(min(visibleLevels, graphLevels))
         var outer = holeRadiusFraction + ringWidthFraction * levels
         var width = ringWidthFraction
@@ -178,6 +182,28 @@ public struct GraphOptions: Sendable, Equatable, Codable {
         guard visibleLevels > 0 else { return holeRadiusFraction }
         let levels = Float(min(visibleLevels, graphLevels))
         return min(maximumRadiusFraction, holeRadiusFraction + ringWidthFraction * levels)
+    }
+}
+
+/// Both layouts use these boundaries so a file keeps its hue when changing graphs.
+struct LayoutAngleRange {
+    let start: Double
+    let end: Double
+
+    init(start: Double, end: Double) {
+        self.start = start
+        self.end = end
+    }
+
+    init(startAngle: Float) {
+        let angle = startAngle.isFinite ? startAngle : GraphOptions().startAngle
+        let start = Double(angle.truncatingRemainder(dividingBy: 2 * .pi))
+        self.init(start: start, end: start + 2 * .pi)
+    }
+
+    func boundary(after size: Int64, total: Int64) -> Double {
+        if size == total { return end }
+        return start + (end - start) * (Double(size) / Double(total))
     }
 }
 

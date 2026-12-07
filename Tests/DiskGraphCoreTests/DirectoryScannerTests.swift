@@ -273,6 +273,30 @@ private func node(_ tree: FileTree, _ relativePath: String) -> NodeID? {
         #expect(tree.errors.contains { $0.code == EACCES })
     }
 
+    @Test(arguments: VolumeScope.allCases)
+    func appliesVolumeScopeToAnUnlistedDirectoryOnAnotherDevice(scope: VolumeScope) throws {
+        let fixture = try Fixture()
+        let child = try fixture.directory("different-volume")
+        try fixture.file("different-volume/payload.bin", bytes: 128)
+        var info = stat()
+        try #require(lstat(child.path, &info) == 0)
+        var options = ScanOptions()
+        options.volumeScope = scope
+        // Present the worker with a different root device and no mount-table entry,
+        // as happens when a firmlink leads to the Data volume via a second path.
+        let state = ScanState(
+            options: options, rootDevice: info.st_dev ^ 1,
+            volumeMap: VolumeMap(excludedMountPoints: []))
+        state.appendRoot(name: "root", flags: [.directory], logicalSize: 0, allocatedSize: 0,
+                         creationTime: 0, modificationTime: 0)
+        state.push(node: 0, path: fixture.root.path)
+        ScanWorker(state: state, options: options, cancellation: ScanCancellation()).run()
+        state.rollUpSizes()
+
+        #expect(state.storage.logicalSize[0] == (scope == .sameVolume ? 0 : 128))
+        #expect(state.storage.childCount[0] == 1)
+    }
+
     @Test func zeroWorkerCountStillScansTheDirectory() throws {
         let fixture = try Fixture()
         try fixture.file("payload.bin", bytes: 42)

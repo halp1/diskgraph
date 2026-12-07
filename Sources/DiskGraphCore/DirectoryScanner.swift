@@ -499,7 +499,7 @@ struct ScannedEntry {
 
 // MARK: - Worker
 
-private final class ScanWorker {
+final class ScanWorker {
     private let state: ScanState
     private let options: ScanOptions
     private let cancellation: ScanCancellation
@@ -573,6 +573,9 @@ private final class ScanWorker {
             // triggers that would block, and the Data volume's duplicate view of `/`.
             if state.volumeMap.excludes(childPath) { continue }
             let entry = entries[sub.index]
+            // Firmlink paths can cross onto the Data volume without appearing as mounts.
+            if options.volumeScope == .sameVolume, entry.device != 0,
+               entry.device != state.rootDevice { continue }
             // Two paths can reach one directory — firmlinks do it all over the boot volume.
             // Whichever gets here first scans it; the other is left as an empty node.
             guard state.claimDirectory(device: entry.device, fileID: entry.fileID) else { continue }

@@ -109,6 +109,29 @@ private func node(_ tree: FileTree, _ relativePath: String) -> NodeID? {
         #expect(try scan(fixture.root, perPath).logicalSize[0] == 16384)
     }
 
+    @Test func countsHardLinkedSymbolicLinkBytesOnce() throws {
+        let fixture = try Fixture()
+        let target = "missing-target"
+        try fixture.symlink("first", to: target)
+        let first = fixture.root.appendingPathComponent("first").path
+        let second = fixture.root.appendingPathComponent("second").path
+        let status = linkat(AT_FDCWD, first, AT_FDCWD, second, 0)
+        try #require(status == 0, "linkat failed with errno \(errno)")
+        var info = stat()
+        try #require(lstat(second, &info) == 0)
+        try #require(info.st_nlink == 2)
+
+        let tree = try scan(fixture.root)
+        #expect(tree.logicalSize[0] == Int64(target.utf8.count))
+        #expect(tree.fileCount[0] == 2)
+        let alias = try #require(node(tree, "second"))
+        #expect(tree.nodeFlags(alias).contains(.symbolicLink))
+
+        var perPath = ScanOptions()
+        perPath.countHardLinksOnce = false
+        #expect(try scan(fixture.root, perPath).logicalSize[0] == 2 * Int64(target.utf8.count))
+    }
+
     @Test func doesNotFollowSymbolicLinks() throws {
         let fixture = try Fixture()
         try fixture.file("real/payload.bin", bytes: 4096)
@@ -146,6 +169,42 @@ private func node(_ tree: FileTree, _ relativePath: String) -> NodeID? {
         // never a partial block, and never the logical size.
         let allocated = tree.allocatedSize[0]
         #expect(allocated % 4096 == 0)
+    }
+
+    @Test func sparseFileSizesMatchStatAtBothScanRoots() throws {
+        let fixture = try Fixture()
+        let file = try fixture.file("sparse.bin", bytes: 1)
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: 32 * 1024 * 1024)
+        try handle.synchronize()
+
+        var info = stat()
+        try #require(lstat(file.path, &info) == 0)
+        let allocated = Int64(info.st_blocks) * 512
+        try #require(allocated < info.st_size)
+
+        for root in [fixture.root, file] {
+            let tree = try scan(root)
+            #expect(tree.logicalSize[0] == 32 * 1024 * 1024)
+            #expect(tree.allocatedSize[0] == allocated)
+        }
+    }
+
+    @Test func rootFileIncludesItsResourceFork() throws {
+        let fixture = try Fixture()
+        let file = try fixture.file("forked.bin", bytes: 10)
+        let resourceFork = Data(repeating: 0x42, count: 20)
+        let result = resourceFork.withUnsafeBytes {
+            setxattr(file.path, XATTR_RESOURCEFORK_NAME, $0.baseAddress, $0.count, 0, 0)
+        }
+        try #require(result == 0)
+
+        let directoryTree = try scan(fixture.root)
+        let fileTree = try scan(file)
+        #expect(directoryTree.logicalSize[0] == 30)
+        #expect(fileTree.logicalSize[0] == 30)
+        #expect(fileTree.allocatedSize[0] == directoryTree.allocatedSize[0])
     }
 
     @Test func flagsPackagesAndStillDescendsByDefault() throws {
@@ -215,6 +274,17 @@ private func node(_ tree: FileTree, _ relativePath: String) -> NodeID? {
         #expect(tree.count == 1)
         #expect(tree.logicalSize[0] == 1234)
         #expect(!tree.isDirectory(0))
+    }
+
+    @Test func scansARootSymbolicLinkAsALink() throws {
+        let fixture = try Fixture()
+        try fixture.file("payload.bin", bytes: 9000)
+        try fixture.symlink("loop", to: ".")
+        let tree = try scan(fixture.root.appendingPathComponent("loop"))
+
+        #expect(tree.count == 1)
+        #expect(tree.nodeFlags(0).contains(.symbolicLink))
+        #expect(tree.logicalSize[0] == 1)
     }
 
     @Test func cancellationStopsTheScan() throws {

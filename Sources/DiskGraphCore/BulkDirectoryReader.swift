@@ -66,6 +66,31 @@ public final class BulkDirectoryReader {
         attributes.fileattr = links | total | alloc
     }
 
+    /// Read the same all-fork sizes for a file selected as the scan root.
+    static func fileSizes(at path: String) -> (logical: Int64?, allocated: Int64?)? {
+        let total = attrgroup_t(ATTR_FILE_TOTALSIZE)
+        let allocated = attrgroup_t(ATTR_FILE_ALLOCSIZE)
+        var attrs = attrlist()
+        attrs.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        attrs.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
+        attrs.fileattr = total | allocated
+
+        let attrOffset = MemoryLayout<UInt32>.size
+        let sizesOffset = attrOffset + MemoryLayout<attribute_set_t>.size
+        var buffer = [UInt8](repeating: 0, count: sizesOffset + 2 * MemoryLayout<Int64>.size)
+        return buffer.withUnsafeMutableBytes { bytes in
+            guard getattrlist(path, &attrs, bytes.baseAddress, bytes.count,
+                              UInt32(FSOPT_NOFOLLOW | FSOPT_PACK_INVAL_ATTRS)) == 0 else { return nil }
+            let returned = bytes.loadUnaligned(fromByteOffset: attrOffset, as: attribute_set_t.self)
+            let logical = returned.fileattr & total != 0
+                ? bytes.loadUnaligned(fromByteOffset: sizesOffset, as: Int64.self) : nil
+            let disk = returned.fileattr & allocated != 0
+                ? bytes.loadUnaligned(fromByteOffset: sizesOffset + MemoryLayout<Int64>.size,
+                                      as: Int64.self) : nil
+            return (logical, disk)
+        }
+    }
+
     deinit { buffer.deallocate() }
 
     /// Reads one batch. Returns `false` once the directory is exhausted.

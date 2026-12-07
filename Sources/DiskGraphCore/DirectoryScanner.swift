@@ -125,7 +125,12 @@ public final class DirectoryScanner {
         guard lstat(root, &rootStat) == 0 else {
             throw ScanFailure.unreadableRoot(path: root, code: errno)
         }
-        let rootIsDirectory = (rootStat.st_mode & S_IFMT) == S_IFDIR
+        let rootType = rootStat.st_mode & S_IFMT
+        var rootFlags: NodeFlags = []
+        if rootType == S_IFDIR { rootFlags.insert(.directory) }
+        if rootType == S_IFLNK { rootFlags.insert(.symbolicLink) }
+        let isDirectory = rootFlags.contains(.directory)
+        let fileSizes = rootType == S_IFREG ? BulkDirectoryReader.fileSizes(at: root) : nil
 
         let state = ScanState(
             options: options,
@@ -134,13 +139,13 @@ public final class DirectoryScanner {
         state.rootPath = root
         state.appendRoot(
             name: (root as NSString).lastPathComponent,
-            isDirectory: rootIsDirectory,
-            logicalSize: rootIsDirectory ? 0 : rootStat.st_size,
-            allocatedSize: rootIsDirectory ? 0 : Int64(rootStat.st_blocks) * 512,
+            flags: rootFlags,
+            logicalSize: isDirectory ? 0 : fileSizes?.logical ?? rootStat.st_size,
+            allocatedSize: isDirectory ? 0 : fileSizes?.allocated ?? Int64(rootStat.st_blocks) * 512,
             creationTime: Int64(rootStat.st_birthtimespec.tv_sec),
             modificationTime: Int64(rootStat.st_mtimespec.tv_sec))
 
-        if rootIsDirectory {
+        if isDirectory {
             _ = state.claimDirectory(device: Int32(rootStat.st_dev), fileID: rootStat.st_ino)
             state.push(node: 0, path: root)
             runWorkers(state: state, options: options, cancellation: cancellation, progress: progress)
@@ -222,11 +227,9 @@ final class ScanState: @unchecked Sendable {
     // MARK: Tree building
 
     func appendRoot(
-        name: String, isDirectory: Bool, logicalSize: Int64, allocatedSize: Int64,
+        name: String, flags: NodeFlags, logicalSize: Int64, allocatedSize: Int64,
         creationTime: Int64, modificationTime: Int64
     ) {
-        var flags = NodeFlags()
-        if isDirectory { flags.insert(.directory) }
         let bytes = Array(name.utf8)
         storage.nameOffset.append(0)
         storage.nameLength.append(UInt16(clamping: bytes.count))
@@ -236,7 +239,7 @@ final class ScanState: @unchecked Sendable {
         storage.childCount.append(0)
         storage.logicalSize.append(logicalSize)
         storage.allocatedSize.append(allocatedSize)
-        storage.fileCount.append(isDirectory ? 0 : 1)
+        storage.fileCount.append(flags.contains(.directory) ? 0 : 1)
         storage.creationTime.append(creationTime)
         storage.modificationTime.append(modificationTime)
         storage.flags.append(flags.rawValue)
@@ -592,7 +595,8 @@ private final class ScanWorker {
             allocated = 0
         }
 
-        if entry.isRegularFile, options.countHardLinksOnce, entry.linkCount > 1 {
+        if (entry.isRegularFile || entry.isSymbolicLink),
+           options.countHardLinksOnce, entry.linkCount > 1 {
             if state.isDuplicateHardLink(device: entry.deviceID, fileID: entry.fileID) {
                 flags.insert(.hardLinkDuplicate)
                 logical = 0

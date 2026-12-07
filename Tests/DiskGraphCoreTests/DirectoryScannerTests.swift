@@ -241,6 +241,49 @@ private func node(_ tree: FileTree, _ relativePath: String) -> NodeID? {
         #expect(tree.nodeFlags(lockedNode).contains(.unreadable))
     }
 
+    @Test func anInaccessibleRootReportsPermissionDenied() throws {
+        let fixture = try Fixture()
+        let locked = try fixture.directory("locked")
+        try fixture.file("locked/hidden.bin", bytes: 32)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
+
+        do {
+            _ = try scan(locked)
+            Issue.record("Expected the scan root to fail with EACCES")
+        } catch let ScanFailure.unreadableRoot(path, code) {
+            #expect(path == (locked.path as NSString).standardizingPath)
+            #expect(code == EACCES)
+        }
+    }
+
+    @Test func aDirectoryWithReadButNoSearchPermissionReportsMissingEntries() throws {
+        let fixture = try Fixture()
+        let locked = try fixture.directory("locked")
+        try fixture.file("locked/hidden.bin", bytes: 32)
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: locked.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
+
+        var info = stat()
+        try #require(lstat(locked.appendingPathComponent("hidden.bin").path, &info) == -1)
+        try #require(errno == EACCES)
+        let tree = try scan(fixture.root)
+        let directory = try #require(node(tree, "locked"))
+        #expect(tree.nodeFlags(directory).contains(.unreadable))
+        #expect(tree.errors.contains { $0.code == EACCES })
+    }
+
+    @Test func zeroWorkerCountStillScansTheDirectory() throws {
+        let fixture = try Fixture()
+        try fixture.file("payload.bin", bytes: 42)
+        var options = ScanOptions()
+        options.threadCount = 0
+
+        let tree = try scan(fixture.root, options)
+        #expect(tree.logicalSize[0] == 42)
+        #expect(tree.fileCount[0] == 1)
+    }
+
     @Test func producesIdenticalTreesAcrossRepeatedScans() throws {
         let fixture = try Fixture()
         for i in 0 ..< 40 { try fixture.file("d\(i % 7)/f\(i).bin", bytes: (i + 1) * 137) }
@@ -285,6 +328,20 @@ private func node(_ tree: FileTree, _ relativePath: String) -> NodeID? {
         #expect(tree.count == 1)
         #expect(tree.nodeFlags(0).contains(.symbolicLink))
         #expect(tree.logicalSize[0] == 1)
+    }
+
+    @Test func aCancelledScanDoesNotResolveItsRoot() throws {
+        let fixture = try Fixture()
+        let nonexistent = fixture.root.appendingPathComponent("missing")
+        let cancellation = ScanCancellation()
+        cancellation.cancel()
+
+        do {
+            _ = try DirectoryScanner().scan(rootPath: nonexistent.path, cancellation: cancellation)
+            Issue.record("Expected a cancelled scan")
+        } catch ScanFailure.cancelled {
+            // Cancellation takes precedence over looking up a root.
+        }
     }
 
     @Test func cancellationStopsTheScan() throws {
@@ -364,6 +421,23 @@ private final class Locked<T>: @unchecked Sendable {
 }
 
 @Suite struct ScanProgressTests {
+    @Test func progressStaysBelowCompleteWhileADirectoryIsInFlight() throws {
+        let state = ScanState(
+            options: ScanOptions(), rootDevice: 1,
+            volumeMap: VolumeMap(excludedMountPoints: []))
+        state.push(node: 1, path: "/first")
+        state.push(node: 2, path: "/second")
+        _ = try #require(state.nextTask())
+        _ = try #require(state.nextTask())
+        state.finishTask()
+
+        let progress = state.progressSnapshot
+        #expect(progress.directoriesScanned == 1)
+        #expect(progress.directoriesPending == 0)
+        #expect(progress.fractionComplete == 0.5)
+        state.finishTask()
+    }
+
     /// The estimate has no total to divide by, so it is the share of *discovered*
     /// directories finished. It must still be monotonic and land exactly on 1.
     @Test func progressRisesMonotonicallyAndEndsComplete() throws {

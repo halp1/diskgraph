@@ -91,7 +91,7 @@ public enum ScanFailure: Error, LocalizedError {
     }
 }
 
-/// Thread-safe flag polled once per directory.
+/// Thread-safe flag polled before work and between enumeration batches.
 public final class ScanCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var flag = false
@@ -119,6 +119,7 @@ public final class DirectoryScanner {
         cancellation: ScanCancellation = ScanCancellation(),
         progress: (@Sendable (ScanProgress) -> Void)? = nil
     ) throws -> FileTree {
+        guard !cancellation.isCancelled else { throw ScanFailure.cancelled }
         let root = (rootPath as NSString).standardizingPath
 
         var rootStat = stat()
@@ -151,9 +152,19 @@ public final class DirectoryScanner {
             runWorkers(state: state, options: options, cancellation: cancellation, progress: progress)
         }
 
-        if cancellation.isCancelled { throw ScanFailure.cancelled }
+        guard !cancellation.isCancelled else { throw ScanFailure.cancelled }
+        if let error = state.errors.first(where: { $0.path == root }) {
+            throw ScanFailure.unreadableRoot(path: error.path, code: error.code)
+        }
 
         state.rollUpSizes()
+        guard !cancellation.isCancelled else { throw ScanFailure.cancelled }
+        if isDirectory, let progress {
+            var completed = state.progressSnapshot
+            completed.fractionComplete = 1
+            progress(completed)
+            guard !cancellation.isCancelled else { throw ScanFailure.cancelled }
+        }
         return FileTree(rootPath: root, storage: state.storage, errors: state.errors)
     }
 
@@ -169,7 +180,7 @@ public final class DirectoryScanner {
 
         let group = DispatchGroup()
         let queue = DispatchQueue.global(qos: .userInitiated)
-        for _ in 0 ..< options.threadCount {
+        for _ in 0 ..< max(1, options.threadCount) {
             queue.async(group: group) {
                 let worker = ScanWorker(state: state, options: options, cancellation: cancellation)
                 worker.run()
@@ -211,6 +222,7 @@ final class ScanState: @unchecked Sendable {
     private var bytesScanned: Int64 = 0
     private var directoriesScanned = 0
     private var directoriesQueued = 0
+    private var directoriesInFlight = 0
     private var currentTopLevel = ""
     /// Kept so the reported fraction never goes backwards when a directory turns out to
     /// contain many more subdirectories than expected.
@@ -385,7 +397,8 @@ final class ScanState: @unchecked Sendable {
             if let task = pending.popLast() {
                 activeWorkers += 1
                 progressLock.lock()
-                directoriesQueued = max(0, directoriesQueued - 1)
+                directoriesQueued -= 1
+                directoriesInFlight += 1
                 progressLock.unlock()
                 return task
             }
@@ -400,6 +413,7 @@ final class ScanState: @unchecked Sendable {
 
     func finishTask() {
         progressLock.lock()
+        directoriesInFlight -= 1
         directoriesScanned += 1
         progressLock.unlock()
 
@@ -446,20 +460,19 @@ final class ScanState: @unchecked Sendable {
         if expected > 0 {
             estimate = min(Double(bytesScanned) / Double(expected), 0.99)
         } else {
-            let known = directoriesScanned + directoriesQueued
+            let known = directoriesScanned + directoriesQueued + directoriesInFlight
             estimate = known > 0 ? min(Double(directoriesScanned) / Double(known), 0.99) : 0
         }
         // Hold just short of complete while work remains, so the bar never sits at 100 %
         // with the scan still running.
         highestFraction = max(highestFraction, estimate)
-        let done = directoriesQueued == 0 && directoriesScanned > 0
         return ScanProgress(
             nodesScanned: nodesScanned,
             bytesScanned: bytesScanned,
             directoriesScanned: directoriesScanned,
             directoriesPending: directoriesQueued,
             currentTopLevel: currentTopLevel,
-            fractionComplete: done ? 1 : highestFraction,
+            fractionComplete: highestFraction,
             isEstimateMeaningful: expected > 0)
     }
 }
@@ -530,7 +543,7 @@ private final class ScanWorker {
         }
         defer { close(fd) }
 
-        while true {
+        while !cancellation.isCancelled {
             var hasMore = false
             do {
                 hasMore = try reader.readBatch(fd: fd) { entry in self.collect(entry) }
@@ -542,7 +555,7 @@ private final class ScanWorker {
             if !hasMore { break }
         }
 
-        guard !entries.isEmpty else { return }
+        guard !cancellation.isCancelled, !entries.isEmpty else { return }
 
         let childDepth = state.depth(of: node) &+ 1
         let first = state.appendChildren(
@@ -644,6 +657,7 @@ private final class ScanWorker {
 private final class ProgressReporter {
     private let state: ScanState
     private let callback: @Sendable (ScanProgress) -> Void
+    private let queue = DispatchQueue(label: "DiskGraph.scan-progress", qos: .utility)
     private var timer: DispatchSourceTimer?
 
     init(state: ScanState, callback: @escaping @Sendable (ScanProgress) -> Void) {
@@ -652,7 +666,7 @@ private final class ProgressReporter {
     }
 
     func start() {
-        let source = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        let source = DispatchSource.makeTimerSource(queue: queue)
         source.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
         let state = self.state
         let callback = self.callback
@@ -664,6 +678,7 @@ private final class ProgressReporter {
     func stop() {
         timer?.cancel()
         timer = nil
-        callback(state.progressSnapshot)
+        // Wait for any callback already executing before the scanner can report completion.
+        queue.sync {}
     }
 }
